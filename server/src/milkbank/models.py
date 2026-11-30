@@ -1,7 +1,7 @@
 from datetime import UTC, date, datetime
 from enum import StrEnum
 
-from sqlalchemy import DateTime, Enum, ForeignKey
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -56,6 +56,17 @@ class DiscardReason(StrEnum):
 class AlertState(StrEnum):
     NORMAL = "normal"
     ALERTED = "alerted"
+
+
+class SubmissionStatus(StrEnum):
+    PENDING = "pending"
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"
+
+
+class RejectReason(StrEnum):
+    NOT_RECEIVED = "not_received"
+    OTHER = "other"
 
 
 def _enum_type(enum_cls: type[StrEnum]) -> Enum:
@@ -113,15 +124,28 @@ class Patient(Base):
         _enum_type(AlertState), default=AlertState.NORMAL
     )
     created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    erased_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class StockRecord(Base):
     __tablename__ = "stock_record"
 
+    __table_args__ = (
+        Index("ix_stock_record_patient_id", "patient_id"),
+        Index(
+            "ux_stock_record_cancel_target",
+            "target_id",
+            unique=True,
+            sqlite_where=text("kind = 'cancel'"),
+        ),
+    )
+
     id: Mapped[int] = mapped_column(primary_key=True)
     patient_id: Mapped[int] = mapped_column(ForeignKey("patient.id"))
     kind: Mapped[RecordKind] = mapped_column(_enum_type(RecordKind))
     count: Mapped[int]
+    ml: Mapped[int | None]
+    ml_unknown: Mapped[int] = mapped_column(default=0, server_default=text("0"))
     discard_reason: Mapped[DiscardReason | None] = mapped_column(
         _enum_type(DiscardReason)
     )
@@ -129,3 +153,95 @@ class StockRecord(Base):
     memo: Mapped[str | None]
     staff_id: Mapped[int] = mapped_column(ForeignKey("staff.id"))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+
+class Pack(Base):
+    __tablename__ = "pack"
+
+    __table_args__ = (
+        Index("ix_pack_patient_out", "patient_id", "out_record_id"),
+        Index("ix_pack_in_record", "in_record_id"),
+        Index("ix_pack_out_record", "out_record_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patient.id"))
+    ml: Mapped[int | None]
+    in_record_id: Mapped[int] = mapped_column(ForeignKey("stock_record.id"))
+    out_record_id: Mapped[int | None] = mapped_column(ForeignKey("stock_record.id"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+
+class LoginAttempt(Base):
+    __tablename__ = "login_attempt"
+
+    username: Mapped[str] = mapped_column(primary_key=True)
+    failed_count: Mapped[int] = mapped_column(default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_failed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+
+class Station(Base):
+    __tablename__ = "station"
+
+    # 사용 중인 제출처끼리만 이름 중복 불가. 사용 중지한 이름은 다시 쓸 수 있다.
+    __table_args__ = (
+        Index(
+            "uq_station_active_name",
+            "name",
+            unique=True,
+            sqlite_where=text("active = 1"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    token_hash: Mapped[str] = mapped_column(unique=True)
+    active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    created_by: Mapped[int] = mapped_column(ForeignKey("staff.id"))
+
+
+class Submission(Base):
+    __tablename__ = "submission"
+
+    __table_args__ = (
+        Index("ix_submission_status_submitted_at", "status", "submitted_at"),
+        Index("ix_submission_patient_id_status", "patient_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patient.id"))
+    station_id: Mapped[int | None] = mapped_column(ForeignKey("station.id"))
+    count: Mapped[int]
+    ml: Mapped[int | None]
+    submitted_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    status: Mapped[SubmissionStatus] = mapped_column(
+        _enum_type(SubmissionStatus), default=SubmissionStatus.PENDING
+    )
+    confirmed_count: Mapped[int | None]
+    confirmed_ml: Mapped[int | None]
+    pack_mls: Mapped[str | None]  # JSON 문자열, 예: "[80, null, 100]"
+    handled_by: Mapped[int | None] = mapped_column(ForeignKey("staff.id"))
+    handled_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    intake_record_id: Mapped[int | None] = mapped_column(ForeignKey("stock_record.id"))
+    reject_reason: Mapped[RejectReason | None] = mapped_column(_enum_type(RejectReason))
+    memo: Mapped[str | None]
+
+
+class GuardianSession(Base):
+    __tablename__ = "guardian_session"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(unique=True)
+    phone: Mapped[str]
+    station_id: Mapped[int | None] = mapped_column(ForeignKey("station.id"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+
+class Setting(Base):
+    __tablename__ = "setting"
+
+    key: Mapped[str] = mapped_column(primary_key=True)
+    value: Mapped[int]

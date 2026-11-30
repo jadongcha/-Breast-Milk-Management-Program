@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from . import packs
 from .clock import Clock
 from .errors import BadRequest, Conflict, Forbidden, NotFound
 from .models import (
@@ -51,6 +52,8 @@ def add_record(
     staff: Staff,
     discard_reason: DiscardReason | None = None,
     memo: str | None = None,
+    pack_mls: list[int | None] | None = None,
+    pack_ids: list[int] | None = None,
 ) -> StockRecord:
     # 첫 쿼리가 쓰기 잠금을 잡는다. 이후 잔량 확인과 삽입이 한 트랜잭션에서 이뤄진다.
     patient = db.get(Patient, patient_id)
@@ -62,6 +65,14 @@ def add_record(
         raise BadRequest("잘못된 기록 종류입니다")
     if not 1 <= count <= 100:
         raise BadRequest("팩 수는 1~100 사이여야 합니다")
+    if kind == RecordKind.INTAKE:
+        if pack_ids is not None:
+            raise BadRequest("사용·폐기일 때만 팩을 고를 수 있습니다")
+        if pack_mls is None:
+            pack_mls = [None] * count
+        packs.validate_pack_mls(pack_mls, count)
+    elif pack_mls is not None:
+        raise BadRequest("입고일 때만 팩 용량을 넣을 수 있습니다")
     if kind == RecordKind.DISCARD and discard_reason is None:
         raise BadRequest("폐기 사유를 선택해 주세요")
     if kind != RecordKind.DISCARD and discard_reason is not None:
@@ -75,6 +86,7 @@ def add_record(
         patient_id=patient_id,
         kind=kind,
         count=count,
+        ml=None,
         discard_reason=discard_reason,
         target_id=None,
         memo=memo,
@@ -83,6 +95,10 @@ def add_record(
     )
     db.add(record)
     db.flush()
+    if kind == RecordKind.INTAKE:
+        packs.create(db, record, pack_mls)
+    else:
+        packs.take(db, record, pack_ids)
     return record
 
 
@@ -118,10 +134,16 @@ def cancel_record(
             raise Forbidden(f"입력 후 {cancel_window_minutes}분이 지나 관리자만 취소할 수 있습니다")
     if target.kind == RecordKind.INTAKE and balance(db, target.patient_id) - target.count < 0:
         raise Conflict("취소하면 재고가 음수가 됩니다")
+    if target.kind == RecordKind.INTAKE:
+        packs.remove_intake(db, target.id)
+    else:
+        packs.release(db, target.id)
     record = StockRecord(
         patient_id=target.patient_id,
         kind=RecordKind.CANCEL,
         count=target.count,
+        ml=target.ml,
+        ml_unknown=target.ml_unknown,
         discard_reason=None,
         target_id=target.id,
         memo=None,
@@ -138,9 +160,12 @@ class RecordView:
     id: int
     kind: RecordKind
     count: int
+    ml: int | None
+    ml_unknown: int
     discard_reason: DiscardReason | None
     target_id: int | None
     memo: str | None
+    staff_id: int
     staff_name: str
     created_at: datetime
     canceled: bool
@@ -161,20 +186,23 @@ def _views(db: Session, patient_id: int, rows) -> list[RecordView]:
             id=r.id,
             kind=r.kind,
             count=r.count,
+            ml=r.ml,
+            ml_unknown=r.ml_unknown,
             discard_reason=r.discard_reason,
             target_id=r.target_id,
             memo=r.memo,
+            staff_id=staff_id,
             staff_name=name,
             created_at=r.created_at,
             canceled=r.id in canceled,
         )
-        for r, name in rows
+        for r, staff_id, name in rows
     ]
 
 
 def recent_records(db: Session, patient_id: int, limit: int = 50) -> list[RecordView]:
     rows = db.execute(
-        select(StockRecord, Staff.name)
+        select(StockRecord, Staff.id, Staff.name)
         .join(Staff, Staff.id == StockRecord.staff_id)
         .where(StockRecord.patient_id == patient_id)
         .order_by(StockRecord.created_at.desc(), StockRecord.id.desc())
@@ -186,7 +214,7 @@ def recent_records(db: Session, patient_id: int, limit: int = 50) -> list[Record
 def record_view(db: Session, record: StockRecord) -> RecordView:
     """기록 한 건을 recent_records와 같은 형태(직원 이름, 취소 여부 포함)로 돌려준다."""
     rows = db.execute(
-        select(StockRecord, Staff.name)
+        select(StockRecord, Staff.id, Staff.name)
         .join(Staff, Staff.id == StockRecord.staff_id)
         .where(StockRecord.id == record.id)
     ).all()

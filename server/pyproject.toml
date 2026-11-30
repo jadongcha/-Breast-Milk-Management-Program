@@ -10,6 +10,9 @@ dependencies = [
     "pydantic>=2",
     "uvicorn",
     "tzdata",
+    "alembic>=1.20.1",
+    "cryptography>=50.0.2",
+    "qrcode[png]>=8.2",
 ]
 
 [dependency-groups]
@@ -17,6 +20,9 @@ dev = ["pytest", "httpx"]
 
 [project.scripts]
 milkbank-create-admin = "milkbank.cli:main"
+milkbank-setup-tls = "milkbank.setup_tls:main"
+milkbank-serve = "milkbank.serve:main"
+milkbank-server = "milkbank.launcher:main"
 
 [build-system]
 requires = ["hatchling"]

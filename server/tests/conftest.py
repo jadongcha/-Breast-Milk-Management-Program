@@ -4,13 +4,15 @@ import pytest
 from sqlalchemy.orm import Session
 
 from milkbank.clock import FakeClock
-from milkbank.db import init_db, make_engine, make_session_factory
+from milkbank.db import make_engine, make_session_factory
+from milkbank.migrate import migrate
 
 
 @pytest.fixture
-def engine(tmp_path):
-    eng = make_engine(tmp_path / "test.db")
-    init_db(eng)
+def engine(tmp_path, clock):
+    path = tmp_path / "test.db"
+    eng = make_engine(path)
+    migrate(eng, path, clock.now())
     yield eng
     eng.dispose()
 
@@ -92,3 +94,74 @@ def admin_token(client, app):
 @pytest.fixture
 def nurse_token(client, app):
     return make_staff(client, app, Role.NURSE, "nurse1")[1]
+
+
+@pytest.fixture
+def seeded_engine(engine, clock):
+    """마이그레이션된 DB에 직원·환자·재고 기록을 하나씩 넣어 돌려준다(0002+ 마이그레이션 시험용)."""
+    from milkbank import patients as patient_service
+    from milkbank.models import RecordKind, StockRecord
+    from milkbank.schemas import PatientCreate
+
+    with make_session_factory(engine)() as session:
+        s, _ = staff_service.create_staff(
+            session, clock, username="seed", name="seed", role=Role.NURSE
+        )
+        p = patient_service.create_patient(
+            session,
+            clock,
+            PatientCreate(
+                reg_no="R1", baby_name="b", bed="1", guardian_name="g",
+                guardian_phone="01012345678",
+            ),
+        )
+        session.add(
+            StockRecord(
+                patient_id=p.id, kind=RecordKind.INTAKE, count=3, staff_id=s.id,
+                created_at=clock.now(),
+            )
+        )
+        session.commit()
+    return engine
+
+
+# --- 보호자/제출 시험 공용 ---
+def _patient(client, admin_token, reg_no, phone="010-1234-5678"):
+    r = client.post(
+        "/patients",
+        json={
+            "reg_no": reg_no, "baby_name": "아기", "bed": "1",
+            "guardian_name": "김엄마", "guardian_phone": phone,
+        },
+        headers=auth(admin_token),
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+@pytest.fixture
+def world(client, admin_token):
+    def station(name):
+        r = client.post("/stations", json={"name": name}, headers=auth(admin_token))
+        return r.json()["station"]["id"], {"X-Station-Token": r.json()["station_token"]}
+
+    a_id, a = station("제출처 A")
+    b_id, b = station("제출처 B")
+    p1 = _patient(client, admin_token, "DEMO-01")
+    p2 = _patient(client, admin_token, "DEMO-02")
+    r = client.post(
+        f"/patients/{p1}/records", json={"kind": "intake", "count": 3},
+        headers=auth(admin_token),
+    )
+    assert r.status_code == 201, r.text
+    return {"a_id": a_id, "b_id": b_id, "a": a, "b": b, "p1": p1, "p2": p2}
+
+
+def _login(client, st, phone="010-1234-5678", baby="DEMO-01"):
+    return client.post("/guardian/login", json={"phone": phone, "baby_id": baby}, headers=st)
+
+
+def _gauth(st, token):
+    return {**st, **auth(token)}
+
+
